@@ -1,0 +1,687 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Create project
+        run: |
+          mkdir -p proj
+          cat > proj/settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "TimeKids"
+          include(":app")
+          EOF
+          cat > proj/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > proj/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+          mkdir -p proj/app
+          cat > proj/app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.kids.timer"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.kids.timer"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      signingConfig = signingConfigs.getByName("debug")
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              buildFeatures { compose = true }
+              composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
+          }
+
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.activity:activity-compose:1.9.0")
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+          }
+          EOF
+          mkdir -p proj/app/src/main
+          cat > proj/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="وقت الصغار"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".TimerService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="countdown timer that locks the screen" />
+                  </service>
+
+                  <receiver
+                      android:name=".AdminReceiver"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_DEVICE_ADMIN">
+                      <meta-data
+                          android:name="android.app.device_admin"
+                          android:resource="@xml/device_admin" />
+                      <intent-filter>
+                          <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p proj/app/src/main/java/com/kids/timer
+          cat > proj/app/src/main/java/com/kids/timer/AdminReceiver.kt <<'EOF'
+          package com.kids.timer
+
+          import android.app.admin.DeviceAdminReceiver
+
+          class AdminReceiver : DeviceAdminReceiver()
+          EOF
+          mkdir -p proj/app/src/main/java/com/kids/timer
+          cat > proj/app/src/main/java/com/kids/timer/MainActivity.kt <<'EOF'
+          package com.kids.timer
+
+          import android.Manifest
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+
+          class MainActivity : ComponentActivity() {
+
+              private val notifLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                  }
+                  setContent { App() }
+              }
+          }
+          EOF
+          mkdir -p proj/app/src/main/java/com/kids/timer
+          cat > proj/app/src/main/java/com/kids/timer/TimerService.kt <<'EOF'
+          package com.kids.timer
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.app.admin.DevicePolicyManager
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.PowerManager
+          import android.os.SystemClock
+          import android.os.VibrationEffect
+          import android.os.Vibrator
+          import android.os.VibratorManager
+          import androidx.core.app.ServiceCompat
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.Job
+          import kotlinx.coroutines.SupervisorJob
+          import kotlinx.coroutines.cancel
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.launch
+
+          class TimerService : Service() {
+
+              private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+              private var job: Job? = null
+              private var wakeLock: PowerManager.WakeLock? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  createChannels()
+                  ServiceCompat.startForeground(
+                      this, 1, runningNotification("وقت الصغار يعمل"),
+                      if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
+                  )
+                  if (wakeLock == null) {
+                      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "timekids:timer")
+                          .apply { acquire(12 * 60 * 60 * 1000L) }
+                  }
+                  if (job == null) {
+                      job = scope.launch {
+                          while (true) {
+                              tick()
+                              delay(500)
+                          }
+                      }
+                  }
+                  return START_STICKY
+              }
+
+              private suspend fun tick() {
+                  val now = SystemClock.elapsedRealtime()
+                  val running = TimerStore.timers.value.filter { it.running }
+                  if (running.isEmpty()) {
+                      stopSelf()
+                      return
+                  }
+                  for (t in running) {
+                      if (t.mode == Mode.DOWN && t.remaining(now) <= 0L) onFinished(t)
+                  }
+                  val text = running.filter { !it.finished }.joinToString("  •  ") {
+                      val shown = if (it.mode == Mode.DOWN) fmt(it.remaining(now), true) else fmt(it.elapsed(now), false)
+                      "${it.name} $shown"
+                  }
+                  if (text.isNotEmpty()) {
+                      val nm = getSystemService(NotificationManager::class.java)
+                      nm.notify(1, runningNotification(text))
+                  }
+              }
+
+              private suspend fun onFinished(t: TimerData) {
+                  TimerStore.finish(t.id)
+                  vibrate()
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.notify(
+                      100 + t.id,
+                      Notification.Builder(this, CH_DONE)
+                          .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                          .setContentTitle("انتهى الوقت")
+                          .setContentText(t.name)
+                          .setContentIntent(openApp())
+                          .setAutoCancel(true)
+                          .build()
+                  )
+                  delay(800)
+                  val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+                  if (dpm.isAdminActive(ComponentName(this, AdminReceiver::class.java))) {
+                      dpm.lockNow()
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              private fun vibrate() {
+                  val v: Vibrator = if (Build.VERSION.SDK_INT >= 31) {
+                      (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+                  } else {
+                      getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                  }
+                  v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 600, 300, 600, 300, 900), -1))
+              }
+
+              private fun openApp(): PendingIntent = PendingIntent.getActivity(
+                  this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+              )
+
+              private fun runningNotification(text: String): Notification =
+                  Notification.Builder(this, CH_RUN)
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                      .setContentTitle("وقت الصغار")
+                      .setContentText(text)
+                      .setOngoing(true)
+                      .setOnlyAlertOnce(true)
+                      .setContentIntent(openApp())
+                      .build()
+
+              private fun createChannels() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CH_RUN, "العدّاد يعمل", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  nm.createNotificationChannel(
+                      NotificationChannel(CH_DONE, "انتهاء الوقت", NotificationManager.IMPORTANCE_HIGH)
+                  )
+              }
+
+              override fun onDestroy() {
+                  job?.cancel()
+                  scope.cancel()
+                  wakeLock?.let { if (it.isHeld) it.release() }
+                  super.onDestroy()
+              }
+
+              companion object {
+                  private const val CH_RUN = "run"
+                  private const val CH_DONE = "done"
+
+                  fun sync(ctx: Context) {
+                      ctx.startForegroundService(Intent(ctx, TimerService::class.java))
+                  }
+              }
+          }
+          EOF
+          mkdir -p proj/app/src/main/java/com/kids/timer
+          cat > proj/app/src/main/java/com/kids/timer/TimerStore.kt <<'EOF'
+          package com.kids.timer
+
+          import android.os.SystemClock
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import kotlinx.coroutines.flow.update
+
+          enum class Mode { UP, DOWN }
+
+          data class TimerData(
+              val id: Int,
+              val name: String,
+              val mode: Mode = Mode.UP,
+              val running: Boolean = false,
+              val startedAt: Long = 0L,
+              val accumulated: Long = 0L,
+              val targetMs: Long = 10 * 60_000L,
+              val finished: Boolean = false
+          ) {
+              fun elapsed(now: Long): Long = accumulated + if (running) (now - startedAt) else 0L
+              fun remaining(now: Long): Long = (targetMs - elapsed(now)).coerceAtLeast(0L)
+          }
+
+          object TimerStore {
+              val timers = MutableStateFlow(
+                  listOf(
+                      TimerData(0, "أحمد"),
+                      TimerData(1, "حمزة"),
+                      TimerData(2, "مع بعضكم")
+                  )
+              )
+
+              private fun now() = SystemClock.elapsedRealtime()
+
+              private fun change(id: Int, f: (TimerData) -> TimerData) {
+                  timers.update { list -> list.map { if (it.id == id) f(it) else it } }
+              }
+
+              fun start(id: Int) = change(id) { t ->
+                  if (t.running) t else {
+                      var x = t
+                      if (x.finished) x = x.copy(accumulated = 0L, finished = false)
+                      if (x.mode == Mode.DOWN && x.accumulated >= x.targetMs) x = x.copy(accumulated = 0L)
+                      x.copy(running = true, startedAt = now())
+                  }
+              }
+
+              fun pause(id: Int) = change(id) { t ->
+                  if (!t.running) t else t.copy(accumulated = t.elapsed(now()), running = false)
+              }
+
+              fun reset(id: Int) = change(id) { it.copy(running = false, accumulated = 0L, finished = false) }
+
+              fun setMode(id: Int, mode: Mode) = change(id) {
+                  it.copy(mode = mode, running = false, accumulated = 0L, finished = false)
+              }
+
+              fun setTarget(id: Int, ms: Long) = change(id) {
+                  it.copy(
+                      targetMs = ms.coerceIn(60_000L, 720 * 60_000L),
+                      running = false, accumulated = 0L, finished = false
+                  )
+              }
+
+              fun finish(id: Int) = change(id) {
+                  it.copy(running = false, accumulated = it.targetMs, finished = true)
+              }
+          }
+
+          fun fmt(ms: Long, ceil: Boolean): String {
+              val total = if (ceil) (ms + 999) / 1000 else ms / 1000
+              val h = total / 3600
+              val m = (total % 3600) / 60
+              val s = total % 60
+              return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%02d:%02d".format(m, s)
+          }
+          EOF
+          mkdir -p proj/app/src/main/java/com/kids/timer
+          cat > proj/app/src/main/java/com/kids/timer/Ui.kt <<'EOF'
+          package com.kids.timer
+
+          import android.app.admin.DevicePolicyManager
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.os.SystemClock
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.layout.Arrangement
+          import androidx.compose.foundation.layout.Box
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.Spacer
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.height
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.layout.size
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.Button
+          import androidx.compose.material3.ButtonDefaults
+          import androidx.compose.material3.CircularProgressIndicator
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.OutlinedButton
+          import androidx.compose.material3.Text
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.CompositionLocalProvider
+          import androidx.compose.runtime.LaunchedEffect
+          import androidx.compose.runtime.collectAsState
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableIntStateOf
+          import androidx.compose.runtime.mutableLongStateOf
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.remember
+          import androidx.compose.runtime.setValue
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.platform.LocalLayoutDirection
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.style.TextAlign
+          import androidx.compose.ui.unit.LayoutDirection
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import kotlinx.coroutines.delay
+
+          private val colors = listOf(
+              Color(0xFF2979FF) to Color(0xFFE6F0FF), // أحمد
+              Color(0xFFFF7043) to Color(0xFFFFEEE6), // حمزة
+              Color(0xFF00BFA5) to Color(0xFFE0F8F3)  // مع بعضكم
+          )
+
+          private fun adminComponent(ctx: Context) = ComponentName(ctx, AdminReceiver::class.java)
+
+          private fun isAdmin(ctx: Context): Boolean {
+              val dpm = ctx.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+              return dpm.isAdminActive(adminComponent(ctx))
+          }
+
+          @Composable
+          fun App() {
+              val ctx = LocalContext.current
+              val timers by TimerStore.timers.collectAsState()
+              var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+              var adminOn by remember { mutableStateOf(true) }
+              var page by remember { mutableIntStateOf(0) }
+
+              LaunchedEffect(Unit) {
+                  while (true) {
+                      now = SystemClock.elapsedRealtime()
+                      adminOn = isAdmin(ctx)
+                      delay(200)
+                  }
+              }
+
+              val (main, soft) = colors[page]
+
+              CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                  MaterialTheme {
+                      Column(
+                          Modifier
+                              .fillMaxSize()
+                              .background(soft)
+                              .padding(16.dp)
+                      ) {
+                          Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                              timers.forEachIndexed { i, t ->
+                                  val c = colors[i].first
+                                  val selected = i == page
+                                  if (selected) {
+                                      Button(
+                                          onClick = { page = i },
+                                          modifier = Modifier.weight(1f).height(52.dp),
+                                          shape = RoundedCornerShape(20.dp),
+                                          colors = ButtonDefaults.buttonColors(containerColor = c),
+                                          contentPadding = androidx.compose.foundation.layout.PaddingValues(4.dp)
+                                      ) { Text(t.name, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White) }
+                                  } else {
+                                      OutlinedButton(
+                                          onClick = { page = i },
+                                          modifier = Modifier.weight(1f).height(52.dp),
+                                          shape = RoundedCornerShape(20.dp),
+                                          contentPadding = androidx.compose.foundation.layout.PaddingValues(4.dp)
+                                      ) { Text(t.name, fontSize = 17.sp, color = c) }
+                                  }
+                              }
+                          }
+
+                          if (!adminOn) {
+                              Spacer(Modifier.height(12.dp))
+                              Column(
+                                  Modifier
+                                      .fillMaxWidth()
+                                      .background(Color.White, RoundedCornerShape(16.dp))
+                                      .padding(12.dp),
+                                  horizontalAlignment = Alignment.CenterHorizontally
+                              ) {
+                                  Text(
+                                      "لقفل الهاتف عند انتهاء الوقت لازم تفعّل الصلاحية مرة واحدة",
+                                      fontSize = 15.sp, color = Color(0xFF444444), textAlign = TextAlign.Center
+                                  )
+                                  Spacer(Modifier.height(6.dp))
+                                  Button(
+                                      onClick = {
+                                          ctx.startActivity(
+                                              Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+                                                  .putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, adminComponent(ctx))
+                                                  .putExtra(
+                                                      DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                                                      "يُستعمل فقط لقفل الشاشة عند انتهاء الوقت."
+                                                  )
+                                          )
+                                      },
+                                      colors = ButtonDefaults.buttonColors(containerColor = main)
+                                  ) { Text("تفعيل القفل") }
+                              }
+                          }
+
+                          TimerPage(timers[page], now, main)
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun TimerPage(t: TimerData, now: Long, color: Color) {
+              val ctx = LocalContext.current
+              val remaining = t.remaining(now)
+              val shown = if (t.mode == Mode.DOWN) fmt(remaining, true) else fmt(t.elapsed(now), false)
+              val progress = if (t.mode == Mode.DOWN) remaining.toFloat() / t.targetMs.toFloat()
+              else (t.elapsed(now) % 60_000L).toFloat() / 60_000f
+
+              Column(
+                  Modifier
+                      .fillMaxSize()
+                      .verticalScroll(rememberScrollState())
+                      .padding(top = 12.dp),
+                  horizontalAlignment = Alignment.CenterHorizontally
+              ) {
+                  Text(t.name, fontSize = 34.sp, fontWeight = FontWeight.Bold, color = color)
+                  Spacer(Modifier.height(12.dp))
+
+                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      ModeButton("عدّاد", t.mode == Mode.UP, !t.running, color, Modifier.weight(1f)) {
+                          TimerStore.setMode(t.id, Mode.UP)
+                      }
+                      ModeButton("عدّ تنازلي", t.mode == Mode.DOWN, !t.running, color, Modifier.weight(1f)) {
+                          TimerStore.setMode(t.id, Mode.DOWN)
+                      }
+                  }
+
+                  Spacer(Modifier.height(20.dp))
+                  Box(contentAlignment = Alignment.Center) {
+                      CircularProgressIndicator(
+                          progress = { progress.coerceIn(0f, 1f) },
+                          modifier = Modifier.size(250.dp),
+                          strokeWidth = 14.dp,
+                          color = color,
+                          trackColor = Color.White
+                      )
+                      Text(shown, fontSize = 52.sp, fontWeight = FontWeight.Bold, color = color)
+                  }
+
+                  if (t.finished) {
+                      Spacer(Modifier.height(8.dp))
+                      Text("انتهى الوقت!", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = color)
+                  }
+
+                  if (t.mode == Mode.DOWN && !t.running) {
+                      Spacer(Modifier.height(16.dp))
+                      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                          Button(
+                              onClick = { TimerStore.setTarget(t.id, t.targetMs - 60_000L) },
+                              colors = ButtonDefaults.buttonColors(containerColor = color)
+                          ) { Text("−", fontSize = 24.sp) }
+                          Text("${t.targetMs / 60_000L} دقيقة", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color(0xFF333333))
+                          Button(
+                              onClick = { TimerStore.setTarget(t.id, t.targetMs + 60_000L) },
+                              colors = ButtonDefaults.buttonColors(containerColor = color)
+                          ) { Text("+", fontSize = 24.sp) }
+                      }
+                      Spacer(Modifier.height(8.dp))
+                      Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                          listOf(5, 10, 15, 30, 60).forEach { m ->
+                              OutlinedButton(
+                                  onClick = { TimerStore.setTarget(t.id, m * 60_000L) },
+                                  contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp)
+                              ) { Text("$m", color = color, fontSize = 16.sp) }
+                          }
+                      }
+                  }
+
+                  Spacer(Modifier.height(24.dp))
+                  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                      Button(
+                          onClick = {
+                              if (t.running) TimerStore.pause(t.id)
+                              else {
+                                  TimerStore.start(t.id)
+                                  TimerService.sync(ctx)
+                              }
+                          },
+                          modifier = Modifier.weight(2f).height(64.dp),
+                          shape = RoundedCornerShape(24.dp),
+                          colors = ButtonDefaults.buttonColors(containerColor = color)
+                      ) {
+                          Text(
+                              if (t.running) "إيقاف مؤقت" else if (t.accumulated > 0 && !t.finished) "تابع" else "ابدأ",
+                              fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White
+                          )
+                      }
+                      OutlinedButton(
+                          onClick = { TimerStore.reset(t.id) },
+                          modifier = Modifier.weight(1f).height(64.dp),
+                          shape = RoundedCornerShape(24.dp)
+                      ) { Text("إعادة", fontSize = 18.sp, color = color) }
+                  }
+                  Spacer(Modifier.height(24.dp))
+              }
+          }
+
+          @Composable
+          private fun ModeButton(
+              label: String, selected: Boolean, enabled: Boolean, color: Color,
+              modifier: Modifier, onClick: () -> Unit
+          ) {
+              if (selected) {
+                  Button(
+                      onClick = onClick, enabled = enabled, modifier = modifier.height(48.dp),
+                      shape = RoundedCornerShape(18.dp),
+                      colors = ButtonDefaults.buttonColors(containerColor = color, disabledContainerColor = color)
+                  ) { Text(label, fontSize = 17.sp, color = Color.White) }
+              } else {
+                  OutlinedButton(
+                      onClick = onClick, enabled = enabled, modifier = modifier.height(48.dp),
+                      shape = RoundedCornerShape(18.dp)
+                  ) { Text(label, fontSize = 17.sp, color = color) }
+              }
+          }
+          EOF
+          mkdir -p proj/app/src/main/res/xml
+          cat > proj/app/src/main/res/xml/device_admin.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-policies>
+                  <force-lock />
+              </uses-policies>
+          </device-admin>
+          EOF
+      - name: Build
+        run: gradle -p proj assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TimeKids-apk
+          path: proj/app/build/outputs/apk/debug/app-debug.apk
