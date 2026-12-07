@@ -94,11 +94,8 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.VIBRATE" />
-              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
 
               <application
                   android:allowBackup="true"
@@ -116,14 +113,9 @@ jobs:
                       </intent-filter>
                   </activity>
 
-                  <service
-                      android:name=".TimerService"
-                      android:exported="false"
-                      android:foregroundServiceType="specialUse">
-                      <property
-                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                          android:value="countdown timer that locks the screen" />
-                  </service>
+                  <receiver
+                      android:name=".AlarmReceiver"
+                      android:exported="false" />
 
                   <receiver
                       android:name=".AdminReceiver"
@@ -148,182 +140,91 @@ jobs:
           class AdminReceiver : DeviceAdminReceiver()
           EOF
           mkdir -p proj/app/src/main/java/com/kids/timer
-          cat > proj/app/src/main/java/com/kids/timer/MainActivity.kt <<'EOF'
+          cat > proj/app/src/main/java/com/kids/timer/AlarmReceiver.kt <<'EOF'
           package com.kids.timer
 
-          import android.Manifest
-          import android.content.pm.PackageManager
-          import android.os.Build
-          import android.os.Bundle
-          import androidx.activity.ComponentActivity
-          import androidx.activity.compose.setContent
-          import androidx.activity.result.contract.ActivityResultContracts
-
-          class MainActivity : ComponentActivity() {
-
-              private val notifLauncher =
-                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
-
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  if (Build.VERSION.SDK_INT >= 33 &&
-                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                  ) {
-                      notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                  }
-                  setContent { App() }
-              }
-          }
-          EOF
-          mkdir -p proj/app/src/main/java/com/kids/timer
-          cat > proj/app/src/main/java/com/kids/timer/TimerService.kt <<'EOF'
-          package com.kids.timer
-
-          import android.app.Notification
-          import android.app.NotificationChannel
-          import android.app.NotificationManager
-          import android.app.PendingIntent
-          import android.app.Service
           import android.app.admin.DevicePolicyManager
+          import android.content.BroadcastReceiver
           import android.content.ComponentName
           import android.content.Context
           import android.content.Intent
-          import android.content.pm.ServiceInfo
           import android.os.Build
-          import android.os.IBinder
-          import android.os.PowerManager
-          import android.os.SystemClock
           import android.os.VibrationEffect
           import android.os.Vibrator
           import android.os.VibratorManager
-          import androidx.core.app.ServiceCompat
-          import kotlinx.coroutines.CoroutineScope
-          import kotlinx.coroutines.Dispatchers
-          import kotlinx.coroutines.Job
-          import kotlinx.coroutines.SupervisorJob
-          import kotlinx.coroutines.cancel
-          import kotlinx.coroutines.delay
-          import kotlinx.coroutines.launch
 
-          class TimerService : Service() {
-
-              private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
-              private var job: Job? = null
-              private var wakeLock: PowerManager.WakeLock? = null
-
-              override fun onBind(intent: Intent?): IBinder? = null
-
-              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-                  createChannels()
-                  ServiceCompat.startForeground(
-                      this, 1, runningNotification("وقت الصغار يعمل"),
-                      if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
-                  )
-                  if (wakeLock == null) {
-                      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "timekids:timer")
-                          .apply { acquire(12 * 60 * 60 * 1000L) }
-                  }
-                  if (job == null) {
-                      job = scope.launch {
-                          while (true) {
-                              tick()
-                              delay(500)
-                          }
-                      }
-                  }
-                  return START_STICKY
-              }
-
-              private suspend fun tick() {
-                  val now = SystemClock.elapsedRealtime()
-                  val running = TimerStore.timers.value.filter { it.running }
-                  if (running.isEmpty()) {
-                      stopSelf()
-                      return
-                  }
-                  for (t in running) {
-                      if (t.mode == Mode.DOWN && t.remaining(now) <= 0L) onFinished(t)
-                  }
-                  val text = running.filter { !it.finished }.joinToString("  •  ") {
-                      val shown = if (it.mode == Mode.DOWN) fmt(it.remaining(now), true) else fmt(it.elapsed(now), false)
-                      "${it.name} $shown"
-                  }
-                  if (text.isNotEmpty()) {
-                      val nm = getSystemService(NotificationManager::class.java)
-                      nm.notify(1, runningNotification(text))
-                  }
-              }
-
-              private suspend fun onFinished(t: TimerData) {
-                  TimerStore.finish(t.id)
-                  vibrate()
-                  val nm = getSystemService(NotificationManager::class.java)
-                  nm.notify(
-                      100 + t.id,
-                      Notification.Builder(this, CH_DONE)
-                          .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-                          .setContentTitle("انتهى الوقت")
-                          .setContentText(t.name)
-                          .setContentIntent(openApp())
-                          .setAutoCancel(true)
-                          .build()
-                  )
-                  delay(800)
-                  val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
-                  if (dpm.isAdminActive(ComponentName(this, AdminReceiver::class.java))) {
+          class AlarmReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  val id = intent.getIntExtra("id", -1)
+                  if (id < 0) return
+                  TimerStore.init(context)
+                  TimerStore.finish(id)
+                  vibrate(context)
+                  val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+                  if (dpm.isAdminActive(ComponentName(context, AdminReceiver::class.java))) {
                       dpm.lockNow()
                   }
               }
 
               @Suppress("DEPRECATION")
-              private fun vibrate() {
+              private fun vibrate(ctx: Context) {
                   val v: Vibrator = if (Build.VERSION.SDK_INT >= 31) {
-                      (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+                      (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
                   } else {
-                      getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                      ctx.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
                   }
                   v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 600, 300, 600, 300, 900), -1))
               }
+          }
+          EOF
+          mkdir -p proj/app/src/main/java/com/kids/timer
+          cat > proj/app/src/main/java/com/kids/timer/Alarms.kt <<'EOF'
+          package com.kids.timer
 
-              private fun openApp(): PendingIntent = PendingIntent.getActivity(
-                  this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
-              )
+          import android.app.AlarmManager
+          import android.app.PendingIntent
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Build
 
-              private fun runningNotification(text: String): Notification =
-                  Notification.Builder(this, CH_RUN)
-                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-                      .setContentTitle("وقت الصغار")
-                      .setContentText(text)
-                      .setOngoing(true)
-                      .setOnlyAlertOnce(true)
-                      .setContentIntent(openApp())
-                      .build()
-
-              private fun createChannels() {
-                  val nm = getSystemService(NotificationManager::class.java)
-                  nm.createNotificationChannel(
-                      NotificationChannel(CH_RUN, "العدّاد يعمل", NotificationManager.IMPORTANCE_LOW)
+          object Alarms {
+              private fun pending(ctx: Context, id: Int): PendingIntent =
+                  PendingIntent.getBroadcast(
+                      ctx, id,
+                      Intent(ctx, AlarmReceiver::class.java).putExtra("id", id),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                   )
-                  nm.createNotificationChannel(
-                      NotificationChannel(CH_DONE, "انتهاء الوقت", NotificationManager.IMPORTANCE_HIGH)
-                  )
-              }
 
-              override fun onDestroy() {
-                  job?.cancel()
-                  scope.cancel()
-                  wakeLock?.let { if (it.isHeld) it.release() }
-                  super.onDestroy()
-              }
-
-              companion object {
-                  private const val CH_RUN = "run"
-                  private const val CH_DONE = "done"
-
-                  fun sync(ctx: Context) {
-                      ctx.startForegroundService(Intent(ctx, TimerService::class.java))
+              fun schedule(ctx: Context, id: Int, triggerElapsed: Long) {
+                  val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  val pi = pending(ctx, id)
+                  val exact = Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()
+                  if (exact) {
+                      am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerElapsed, pi)
+                  } else {
+                      am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerElapsed, pi)
                   }
+              }
+
+              fun cancel(ctx: Context, id: Int) {
+                  val am = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  am.cancel(pending(ctx, id))
+              }
+          }
+          EOF
+          mkdir -p proj/app/src/main/java/com/kids/timer
+          cat > proj/app/src/main/java/com/kids/timer/MainActivity.kt <<'EOF'
+          package com.kids.timer
+
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  TimerStore.init(this)
+                  setContent { App() }
               }
           }
           EOF
@@ -331,6 +232,7 @@ jobs:
           cat > proj/app/src/main/java/com/kids/timer/TimerStore.kt <<'EOF'
           package com.kids.timer
 
+          import android.content.Context
           import android.os.SystemClock
           import kotlinx.coroutines.flow.MutableStateFlow
           import kotlinx.coroutines.flow.update
@@ -360,40 +262,101 @@ jobs:
                   )
               )
 
-              private fun now() = SystemClock.elapsedRealtime()
+              private var ctx: Context? = null
 
-              private fun change(id: Int, f: (TimerData) -> TimerData) {
-                  timers.update { list -> list.map { if (it.id == id) f(it) else it } }
+              fun init(c: Context) {
+                  if (ctx != null) return
+                  ctx = c.applicationContext
+                  load()
               }
 
-              fun start(id: Int) = change(id) { t ->
-                  if (t.running) t else {
-                      var x = t
-                      if (x.finished) x = x.copy(accumulated = 0L, finished = false)
-                      if (x.mode == Mode.DOWN && x.accumulated >= x.targetMs) x = x.copy(accumulated = 0L)
-                      x.copy(running = true, startedAt = now())
+              private fun now() = SystemClock.elapsedRealtime()
+
+              private fun save() {
+                  val e = ctx?.getSharedPreferences("timers", Context.MODE_PRIVATE)?.edit() ?: return
+                  timers.value.forEach {
+                      e.putString("t${it.id}", "${it.mode.name}|${it.running}|${it.startedAt}|${it.accumulated}|${it.targetMs}|${it.finished}")
+                  }
+                  e.apply()
+              }
+
+              private fun load() {
+                  val p = ctx?.getSharedPreferences("timers", Context.MODE_PRIVATE) ?: return
+                  val n = now()
+                  timers.value = timers.value.map { t ->
+                      val s = p.getString("t${t.id}", null) ?: return@map t
+                      try {
+                          val a = s.split("|")
+                          var x = t.copy(
+                              mode = Mode.valueOf(a[0]), running = a[1].toBoolean(),
+                              startedAt = a[2].toLong(), accumulated = a[3].toLong(),
+                              targetMs = a[4].toLong(), finished = a[5].toBoolean()
+                          )
+                          if (x.running && x.startedAt > n) x = x.copy(running = false, accumulated = 0L)
+                          if (x.running && x.mode == Mode.DOWN && x.remaining(n) <= 0L) {
+                              x = x.copy(running = false, accumulated = x.targetMs, finished = true)
+                          }
+                          x
+                      } catch (e: Exception) {
+                          t
+                      }
                   }
               }
 
-              fun pause(id: Int) = change(id) { t ->
-                  if (!t.running) t else t.copy(accumulated = t.elapsed(now()), running = false)
+              private fun change(id: Int, f: (TimerData) -> TimerData) {
+                  timers.update { list -> list.map { if (it.id == id) f(it) else it } }
+                  save()
               }
 
-              fun reset(id: Int) = change(id) { it.copy(running = false, accumulated = 0L, finished = false) }
-
-              fun setMode(id: Int, mode: Mode) = change(id) {
-                  it.copy(mode = mode, running = false, accumulated = 0L, finished = false)
+              private fun cancelAlarm(id: Int) {
+                  ctx?.let { Alarms.cancel(it, id) }
               }
 
-              fun setTarget(id: Int, ms: Long) = change(id) {
-                  it.copy(
-                      targetMs = ms.coerceIn(60_000L, 720 * 60_000L),
-                      running = false, accumulated = 0L, finished = false
-                  )
+              fun start(id: Int) {
+                  change(id) { t ->
+                      if (t.running) t else {
+                          var x = t
+                          if (x.finished) x = x.copy(accumulated = 0L, finished = false)
+                          if (x.mode == Mode.DOWN && x.accumulated >= x.targetMs) x = x.copy(accumulated = 0L)
+                          x.copy(running = true, startedAt = now())
+                      }
+                  }
+                  val t = timers.value.first { it.id == id }
+                  if (t.running && t.mode == Mode.DOWN) {
+                      ctx?.let { Alarms.schedule(it, id, t.startedAt + t.targetMs - t.accumulated) }
+                  }
               }
 
-              fun finish(id: Int) = change(id) {
-                  it.copy(running = false, accumulated = it.targetMs, finished = true)
+              fun pause(id: Int) {
+                  cancelAlarm(id)
+                  change(id) { t ->
+                      if (!t.running) t else t.copy(accumulated = t.elapsed(now()), running = false)
+                  }
+              }
+
+              fun reset(id: Int) {
+                  cancelAlarm(id)
+                  change(id) { it.copy(running = false, accumulated = 0L, finished = false) }
+              }
+
+              fun setMode(id: Int, mode: Mode) {
+                  cancelAlarm(id)
+                  change(id) { it.copy(mode = mode, running = false, accumulated = 0L, finished = false) }
+              }
+
+              fun setTarget(id: Int, ms: Long) {
+                  cancelAlarm(id)
+                  change(id) {
+                      it.copy(
+                          targetMs = ms.coerceIn(60_000L, 720 * 60_000L),
+                          running = false, accumulated = 0L, finished = false
+                      )
+                  }
+              }
+
+              fun finish(id: Int) {
+                  cancelAlarm(id)
+                  change(id) { it.copy(running = false, accumulated = it.targetMs, finished = true) }
               }
           }
 
@@ -472,6 +435,7 @@ jobs:
           @Composable
           fun App() {
               val ctx = LocalContext.current
+              TimerStore.init(ctx)
               val timers by TimerStore.timers.collectAsState()
               var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
               var adminOn by remember { mutableStateOf(true) }
@@ -629,7 +593,6 @@ jobs:
                               if (t.running) TimerStore.pause(t.id)
                               else {
                                   TimerStore.start(t.id)
-                                  TimerService.sync(ctx)
                               }
                           },
                           modifier = Modifier.weight(2f).height(64.dp),
