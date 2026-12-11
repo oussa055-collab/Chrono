@@ -7,6 +7,40 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Icône de l'application
+        run: |
+          set -e
+          if [ ! -f icon_foreground.png ]; then
+            echo "ERREUR: icon_foreground.png introuvable à la racine du dépôt"
+            exit 1
+          fi
+          RES=proj/app/src/main/res
+          mkdir -p $RES/drawable-nodpi $RES/mipmap-anydpi-v26 $RES/values proj/app/src/debug proj/app/src/release
+          cp icon_foreground.png $RES/drawable-nodpi/ic_launcher_foreground.png
+          cat > $RES/values/ic_launcher_background.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#0A2E9A</color>
+          </resources>
+          EOF
+          cat > $RES/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF
+          cp $RES/mipmap-anydpi-v26/ic_launcher.xml $RES/mipmap-anydpi-v26/ic_launcher_round.xml
+          cat > proj/app/src/debug/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round" />
+          </manifest>
+          EOF
+          cp proj/app/src/debug/AndroidManifest.xml proj/app/src/release/AndroidManifest.xml
+          find proj/app/src -type f | sort
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
